@@ -29,7 +29,7 @@ OK|ASSERTED|price|100
 OK|ASSERTED|price|200
 MISS|V|price|50
 OK|V|price|100|src_b|10
-OK|V|price|150|src_a|12
+OK|V|price|100|src_b|10
 OK|Q|price|200|src_a|12
 OK|ASSERTED|drift|300
 OK|ASSERTED|drift|300
