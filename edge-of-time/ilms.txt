@@ -1,0 +1,7 @@
+# Sovereign Intelligence Protocol — Edge-of-Time (SIP)
+
+> Deterministic time-indexed assertion (`A`), edge query (`Q`), and point-in-time (`V` / `AT`) state engine for AI agents and automated pipelines.
+
+- [Agent Skill Spec](SKILL.md): Compact pipe-delimited `A` / `Q` / `V` wire syntax, deterministic ordering rules, status tokens (`OK`, `MISS`, `CONFLICT`, `ERR`), and `3 / 6 / 9` starter pacing.
+- [C11 v0.1 Engine](aqv_core.c): Self-contained C11 implementation parsing `A|<ts_unix_ns>|<src>|<key>|<val>`, `Q|<key>`, and `V|<key>|<ts_unix_ns>` from stdin.
+- [Smoke Test Suite](smoke_test.sh): Compiles and runs deterministic assertions, point-in-time lookups, conflict checks, and error handling.
