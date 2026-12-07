@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_RECORDS 4096
+#define INITIAL_CAP 4096
 #define MAX_SRC 64
 #define MAX_KEY 128
 #define MAX_VAL 256
@@ -18,8 +18,20 @@ typedef struct {
     size_t seq;
 } Assertion;
 
-static Assertion g_records[MAX_RECORDS];
+static Assertion *g_records = NULL;
 static size_t g_count = 0;
+static size_t g_cap = 0;
+static FILE *g_out_fp = NULL;
+
+static int ensure_capacity(void) {
+    if (g_count < g_cap) return 1;
+    size_t next_cap = (g_cap == 0) ? INITIAL_CAP : g_cap * 2;
+    Assertion *next = realloc(g_records, next_cap * sizeof(Assertion));
+    if (!next) return 0;
+    g_records = next;
+    g_cap = next_cap;
+    return 1;
+}
 
 static int cmp_assertions(const void *a, const void *b) {
     const Assertion *x = (const Assertion *)a;
@@ -61,29 +73,26 @@ static int parse_i64(const char *s, int64_t *out) {
     return 1;
 }
 
-static void handle_assert(const char *rest) {
+static int apply_assert_record(const char *rest, int64_t *out_ts, char *out_key, size_t out_key_sz) {
     char buf[MAX_LINE];
     snprintf(buf, sizeof(buf), "%s", rest);
 
     char *f[4];
     int n = split_pipes(buf, f, 4);
     if (n != 4 || f[0][0] == '\0' || f[1][0] == '\0' || f[2][0] == '\0' || f[3][0] == '\0') {
-        printf("ERR|BAD_ASSERT_FORMAT\n");
-        return;
+        return -1; /* BAD_ASSERT_FORMAT */
     }
     if (strlen(f[1]) >= MAX_SRC || strlen(f[2]) >= MAX_KEY || strlen(f[3]) >= MAX_VAL) {
-        printf("ERR|FIELD_TOO_LONG\n");
-        return;
-    }
-    if (g_count >= MAX_RECORDS) {
-        printf("ERR|CAPACITY_FULL\n");
-        return;
+        return -2; /* FIELD_TOO_LONG */
     }
 
     int64_t ts = 0;
     if (!parse_i64(f[0], &ts)) {
-        printf("ERR|BAD_TS\n");
-        return;
+        return -3; /* BAD_TS */
+    }
+
+    if (!ensure_capacity()) {
+        return -4; /* ALLOC_FAILED */
     }
 
     Assertion *rec = &g_records[g_count];
@@ -95,7 +104,41 @@ static void handle_assert(const char *rest) {
     g_count++;
 
     qsort(g_records, g_count, sizeof(Assertion), cmp_assertions);
-    printf("OK|ASSERTED|%s|%lld\n", rec->key, (long long)rec->ts);
+
+    if (out_ts) *out_ts = ts;
+    if (out_key && out_key_sz > 0) {
+        snprintf(out_key, out_key_sz, "%s", rec->key);
+    }
+    return 0;
+}
+
+static void handle_assert(const char *rest) {
+    int64_t ts = 0;
+    char key[MAX_KEY];
+    int rc = apply_assert_record(rest, &ts, key, sizeof(key));
+    if (rc == -1) {
+        printf("ERR|BAD_ASSERT_FORMAT\n");
+        return;
+    }
+    if (rc == -2) {
+        printf("ERR|FIELD_TOO_LONG\n");
+        return;
+    }
+    if (rc == -3) {
+        printf("ERR|BAD_TS\n");
+        return;
+    }
+    if (rc != 0) {
+        printf("ERR|ALLOC_FAILED\n");
+        return;
+    }
+
+    if (g_out_fp) {
+        fprintf(g_out_fp, "A|%s\n", rest);
+        fflush(g_out_fp);
+    }
+
+    printf("OK|ASSERTED|%s|%lld\n", key, (long long)ts);
 }
 
 static void eval_key_up_to(const char *mode, const char *key, int has_limit, int64_t target_ts) {
@@ -168,11 +211,61 @@ static void handle_query_at(const char *rest) {
     eval_key_up_to("V", f[0], 1, target_ts);
 }
 
-int main(void) {
+static void drain_rest_of_line(FILE *fp) {
+    int ch;
+    while ((ch = fgetc(fp)) != EOF) {
+        if (ch == '\n') break;
+    }
+}
+
+static int replay_file(const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        fprintf(stderr, "ERR|OPEN_INPUT_FAILED|%s\n", path);
+        return 1;
+    }
+
+    char line[MAX_LINE];
+    while (fgets(line, sizeof(line), fp)) {
+        size_t len = strlen(line);
+        int has_nl = (len > 0 && line[len - 1] == '\n');
+        if (!has_nl && len == sizeof(line) - 1) {
+            drain_rest_of_line(fp);
+            fprintf(stderr, "ERR|REPLAY_LINE_TOO_LONG\n");
+            fclose(fp);
+            return 1;
+        }
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+        if (len == 0) continue;
+
+        if (strncmp(line, "A|", 2) == 0) {
+            if (apply_assert_record(line + 2, NULL, NULL, 0) != 0) {
+                fprintf(stderr, "ERR|REPLAY_BAD_ASSERT|%s\n", line);
+                fclose(fp);
+                return 1;
+            }
+        }
+    }
+
+    fclose(fp);
+    return 0;
+}
+
+static void process_stream(FILE *fp) {
     char line[MAX_LINE];
 
-    while (fgets(line, sizeof(line), stdin)) {
+    while (fgets(line, sizeof(line), fp)) {
         size_t len = strlen(line);
+        int has_nl = (len > 0 && line[len - 1] == '\n');
+        if (!has_nl && len == sizeof(line) - 1) {
+            drain_rest_of_line(fp);
+            printf("ERR|LINE_TOO_LONG\n");
+            fflush(stdout);
+            continue;
+        }
+
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
             line[--len] = '\0';
         }
@@ -187,7 +280,49 @@ int main(void) {
         } else {
             printf("ERR|UNKNOWN_CMD\n");
         }
+        fflush(stdout);
+    }
+}
+
+static void print_usage(void) {
+    fprintf(stderr, "Usage: aqv_core [-i input_log] [-o output_log]\n");
+}
+
+int main(int argc, char **argv) {
+    const char *in_path = NULL;
+    const char *out_path = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) {
+            in_path = argv[++i];
+        } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+            out_path = argv[++i];
+        } else {
+            print_usage();
+            free(g_records);
+            return 2;
+        }
     }
 
+    if (in_path && replay_file(in_path) != 0) {
+        free(g_records);
+        return 1;
+    }
+
+    if (out_path) {
+        g_out_fp = fopen(out_path, "a");
+        if (!g_out_fp) {
+            fprintf(stderr, "ERR|OPEN_OUTPUT_FAILED|%s\n", out_path);
+            free(g_records);
+            return 1;
+        }
+    }
+
+    process_stream(stdin);
+
+    if (g_out_fp) {
+        fclose(g_out_fp);
+    }
+    free(g_records);
     return 0;
 }
