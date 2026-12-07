@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,18 +33,46 @@ static int cmp_assertions(const void *a, const void *b) {
     return 0;
 }
 
+static int split_pipes(char *buf, char **fields, int max_fields) {
+    int count = 0;
+    char *cur = buf;
+    fields[count++] = cur;
+
+    while (*cur != '\0') {
+        if (*cur == '|') {
+            *cur = '\0';
+            if (count >= max_fields) {
+                return -1;
+            }
+            fields[count++] = cur + 1;
+        }
+        cur++;
+    }
+    return count;
+}
+
+static int parse_i64(const char *s, int64_t *out) {
+    if (!s || *s == '\0') return 0;
+    errno = 0;
+    char *endptr = NULL;
+    long long v = strtoll(s, &endptr, 10);
+    if (errno != 0 || endptr == s || *endptr != '\0') return 0;
+    *out = (int64_t)v;
+    return 1;
+}
+
 static void handle_assert(const char *rest) {
     char buf[MAX_LINE];
     snprintf(buf, sizeof(buf), "%s", rest);
 
-    char *p_ts = strtok(buf, "|");
-    char *p_src = strtok(NULL, "|");
-    char *p_key = strtok(NULL, "|");
-    char *p_val = strtok(NULL, "|");
-    char *p_extra = strtok(NULL, "|");
-
-    if (!p_ts || !p_src || !p_key || !p_val || p_extra) {
+    char *f[4];
+    int n = split_pipes(buf, f, 4);
+    if (n != 4 || f[0][0] == '\0' || f[1][0] == '\0' || f[2][0] == '\0' || f[3][0] == '\0') {
         printf("ERR|BAD_ASSERT_FORMAT\n");
+        return;
+    }
+    if (strlen(f[1]) >= MAX_SRC || strlen(f[2]) >= MAX_KEY || strlen(f[3]) >= MAX_VAL) {
+        printf("ERR|FIELD_TOO_LONG\n");
         return;
     }
     if (g_count >= MAX_RECORDS) {
@@ -51,18 +80,17 @@ static void handle_assert(const char *rest) {
         return;
     }
 
-    char *endptr = NULL;
-    long long ts_ll = strtoll(p_ts, &endptr, 10);
-    if (endptr == p_ts || *endptr != '\0') {
+    int64_t ts = 0;
+    if (!parse_i64(f[0], &ts)) {
         printf("ERR|BAD_TS\n");
         return;
     }
 
     Assertion *rec = &g_records[g_count];
-    rec->ts = (int64_t)ts_ll;
-    snprintf(rec->src, sizeof(rec->src), "%s", p_src);
-    snprintf(rec->key, sizeof(rec->key), "%s", p_key);
-    snprintf(rec->val, sizeof(rec->val), "%s", p_val);
+    rec->ts = ts;
+    snprintf(rec->src, sizeof(rec->src), "%s", f[1]);
+    snprintf(rec->key, sizeof(rec->key), "%s", f[2]);
+    snprintf(rec->val, sizeof(rec->val), "%s", f[3]);
     rec->seq = g_count;
     g_count++;
 
@@ -70,88 +98,74 @@ static void handle_assert(const char *rest) {
     printf("OK|ASSERTED|%s|%lld\n", rec->key, (long long)rec->ts);
 }
 
-static void handle_query_edge(const char *key) {
-    const Assertion *latest = NULL;
+static void eval_key_up_to(const char *mode, const char *key, int has_limit, int64_t target_ts) {
+    int found = 0;
+    int64_t best_ts = 0;
+    const char *first_val = NULL;
+    const Assertion *winner = NULL;
     int conflict = 0;
 
     for (size_t i = 0; i < g_count; i++) {
         if (strcmp(g_records[i].key, key) != 0) continue;
-        if (!latest) {
-            latest = &g_records[i];
+        if (has_limit && g_records[i].ts > target_ts) continue;
+
+        if (!found || g_records[i].ts > best_ts) {
+            found = 1;
+            best_ts = g_records[i].ts;
+            first_val = g_records[i].val;
+            winner = &g_records[i];
             conflict = 0;
-        } else if (g_records[i].ts > latest->ts) {
-            latest = &g_records[i];
-            conflict = 0;
-        } else if (g_records[i].ts == latest->ts) {
-            if (strcmp(g_records[i].val, latest->val) != 0) {
+        } else if (g_records[i].ts == best_ts) {
+            if (first_val && strcmp(g_records[i].val, first_val) != 0) {
                 conflict = 1;
             }
-            latest = &g_records[i];
+            winner = &g_records[i];
         }
     }
 
-    if (!latest) {
-        printf("MISS|Q|%s\n", key);
+    if (!found || !winner) {
+        if (has_limit) {
+            printf("MISS|%s|%s|%lld\n", mode, key, (long long)target_ts);
+        } else {
+            printf("MISS|%s|%s\n", mode, key);
+        }
         return;
     }
+
     if (conflict) {
-        printf("CONFLICT|Q|%s|%lld|%s\n", key, (long long)latest->ts, latest->val);
+        printf("CONFLICT|%s|%s|%lld|%s\n", mode, key, (long long)winner->ts, winner->val);
         return;
     }
-    printf("OK|Q|%s|%lld|%s|%s\n", key, (long long)latest->ts, latest->src, latest->val);
+
+    printf("OK|%s|%s|%lld|%s|%s\n", mode, key, (long long)winner->ts, winner->src, winner->val);
+}
+
+static void handle_query_edge(const char *rest) {
+    if (!rest || *rest == '\0' || strchr(rest, '|') != NULL) {
+        printf("ERR|BAD_Q_FORMAT\n");
+        return;
+    }
+    eval_key_up_to("Q", rest, 0, 0);
 }
 
 static void handle_query_at(const char *rest) {
     char buf[MAX_LINE];
     snprintf(buf, sizeof(buf), "%s", rest);
 
-    char *p_key = strtok(buf, "|");
-    char *p_ts = strtok(NULL, "|");
-    char *p_extra = strtok(NULL, "|");
-
-    if (!p_key || !p_ts || p_extra) {
+    char *f[2];
+    int n = split_pipes(buf, f, 2);
+    if (n != 2 || f[0][0] == '\0' || f[1][0] == '\0') {
         printf("ERR|BAD_V_FORMAT\n");
         return;
     }
 
-    char *endptr = NULL;
-    long long target_ll = strtoll(p_ts, &endptr, 10);
-    if (endptr == p_ts || *endptr != '\0') {
+    int64_t target_ts = 0;
+    if (!parse_i64(f[1], &target_ts)) {
         printf("ERR|BAD_TS\n");
         return;
     }
-    int64_t target_ts = (int64_t)target_ll;
 
-    const Assertion *best = NULL;
-    int conflict = 0;
-
-    for (size_t i = 0; i < g_count; i++) {
-        if (strcmp(g_records[i].key, p_key) != 0) continue;
-        if (g_records[i].ts > target_ts) break;
-
-        if (!best) {
-            best = &g_records[i];
-            conflict = 0;
-        } else if (g_records[i].ts > best->ts) {
-            best = &g_records[i];
-            conflict = 0;
-        } else if (g_records[i].ts == best->ts) {
-            if (strcmp(g_records[i].val, best->val) != 0) {
-                conflict = 1;
-            }
-            best = &g_records[i];
-        }
-    }
-
-    if (!best) {
-        printf("MISS|V|%s|%lld\n", p_key, (long long)target_ts);
-        return;
-    }
-    if (conflict) {
-        printf("CONFLICT|V|%s|%lld|%s\n", p_key, (long long)best->ts, best->val);
-        return;
-    }
-    printf("OK|V|%s|%lld|%s|%s\n", p_key, (long long)best->ts, best->src, best->val);
+    eval_key_up_to("V", f[0], 1, target_ts);
 }
 
 int main(void) {
